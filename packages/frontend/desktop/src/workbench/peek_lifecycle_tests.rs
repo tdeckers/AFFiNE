@@ -904,3 +904,273 @@ fn center_peek_follows_page_width_changes_while_open() {
         assert_width(full_width);
     }
 }
+
+#[cfg(test)]
+mod controls_and_info {
+    use super::*;
+
+    #[test]
+    fn copy_link_in_peek_keeps_mode_selection_and_shows_toast() {
+        use crate::peek_view::PeekSelection;
+
+        for web_chrome in [false, true] {
+            for (doc_id, mode, block_ids, element_ids, expected_query) in [
+                (
+                    TARGET,
+                    DocViewMode::Page,
+                    vec!["p-sync".to_owned(), "code-sync".to_owned()],
+                    Vec::new(),
+                    "mode=page&blockIds=p-sync%2Ccode-sync",
+                ),
+                (
+                    "doc-board",
+                    DocViewMode::Edgeless,
+                    Vec::new(),
+                    vec!["shape-sidebar".to_owned()],
+                    "mode=edgeless&elementIds=shape-sidebar",
+                ),
+            ] {
+                let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, DATE);
+                state.web_chrome = web_chrome;
+                let ws_id = state.store.active_workspace().id.clone();
+                state.open_peek_view_with_mode(doc_id, Some(mode));
+                state.peek_view.pending_selection = Some(PeekSelection {
+                    block_ids: block_ids.clone(),
+                    element_ids: element_ids.clone(),
+                });
+                let ui = Workbench::new(state);
+                ui.shell(|shell, _, _| {
+                    // Mount already consumed pending_selection; selection remains retained.
+                    assert_eq!(shell.state.peek_view.pending_selection, None);
+                    assert!(shell.state.peek_view.is_open());
+                });
+
+                ui.click("desktop.peek.copy_link");
+
+                ui.shell(|shell, window, cx| {
+                    assert!(shell.state.peek_view.is_open());
+                    let expected = if web_chrome {
+                        format!("https://app.affine.pro/desktop/?workspace={ws_id}&doc={doc_id}&{expected_query}")
+                    } else {
+                        format!(
+                            "https://app.affine.pro/workspace/{ws_id}/{doc_id}?{expected_query}"
+                        )
+                    };
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|item| item.text()),
+                        Some(expected),
+                        "web_chrome={web_chrome}, doc={doc_id}"
+                    );
+                    let toast = &window.frame_snapshot().elements["desktop.workbench.toast"];
+                    assert_eq!(toast.text.as_deref(), Some("Copied link to clipboard"));
+                });
+
+                // Advancing the scheduler clock dismisses the toast while keeping Peek open.
+                ui.frame();
+                ui.shell(|shell, window, _| {
+                    assert!(shell.state.peek_view.is_open());
+                    assert!(
+                        !window
+                            .frame_snapshot()
+                            .elements
+                            .contains_key("desktop.workbench.toast")
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn open_info_keeps_center_peek_open_and_nests_escape_tag_input_and_backdrop() {
+        let ui = Workbench::new(DesktopAppState::seed_showcase(ThemeMode::Light, DATE));
+        ui.click_paragraph();
+        let source_focus = ui.input(|input| input.focus_id().expect("source focus"));
+        ui.click_reference(true);
+        let peek_focus = ui.input(|input| input.focus_id().expect("peek focus"));
+        assert_ne!(peek_focus, source_focus);
+
+        // 1. Nested Escape: TagInput -> DocInfoModal -> Center Peek -> source editor.
+        ui.click("desktop.peek.open_info");
+        ui.frame();
+        ui.shell(|shell, window, _| {
+            assert!(shell.state.peek_view.is_open());
+            assert!(shell.state.peek_view.info_open);
+            let elements = &window.frame_snapshot().elements;
+            assert!(elements.contains_key("desktop.peek.modal"));
+            assert!(elements.contains_key("desktop.header.dialog"));
+            assert!(elements.contains_key("desktop.header.info.tag.add"));
+            assert!(elements.contains_key("desktop.header.info.builtin.createdAt"));
+        });
+
+        ui.click("desktop.header.info.tag.add");
+        ui.frame();
+        ui.shell(|_, window, _| {
+            assert!(
+                window
+                    .frame_snapshot()
+                    .elements
+                    .contains_key("desktop.header.info.tag.input")
+            );
+        });
+
+        ui.escape();
+        ui.frame();
+        ui.shell(|shell, window, _| {
+            let elements = &window.frame_snapshot().elements;
+            assert!(!elements.contains_key("desktop.header.info.tag.input"));
+            assert!(elements.contains_key("desktop.header.dialog"));
+            assert!(shell.state.peek_view.info_open);
+            assert!(shell.state.peek_view.is_open());
+        });
+
+        ui.escape();
+        ui.frame();
+        ui.shell(|shell, window, _| {
+            assert!(!shell.state.peek_view.info_open);
+            assert!(shell.state.peek_view.is_open());
+            assert!(
+                !window
+                    .frame_snapshot()
+                    .elements
+                    .contains_key("desktop.header.dialog")
+            );
+            assert!(
+                window
+                    .frame_snapshot()
+                    .elements
+                    .contains_key("desktop.peek.modal")
+            );
+        });
+        assert_eq!(ui.input(|input| input.focus_id()), Some(peek_focus));
+
+        ui.escape();
+        ui.frame();
+        ui.shell(|shell, _, _| assert!(!shell.state.peek_view.is_open()));
+        assert_eq!(ui.input(|input| input.focus_id()), Some(source_focus));
+
+        // 2. Close button and outside backdrop dismiss DocInfoModal without closing Center Peek.
+        for dismiss_via_close in [true, false] {
+            ui.click_reference(true);
+            let peek_focus = ui.input(|input| input.focus_id().expect("peek focus"));
+            ui.click("desktop.peek.open_info");
+            ui.frame();
+            if dismiss_via_close {
+                ui.click("desktop.header.dialog.close");
+            } else {
+                ui.window.simulate_click(point(px(4.0), px(4.0)));
+            }
+            ui.frame();
+            ui.shell(|shell, window, _| {
+                assert!(!shell.state.peek_view.info_open);
+                assert!(shell.state.peek_view.is_open());
+                assert!(
+                    !window
+                        .frame_snapshot()
+                        .elements
+                        .contains_key("desktop.header.dialog")
+                );
+            });
+            assert_eq!(ui.input(|input| input.focus_id()), Some(peek_focus));
+            ui.escape();
+            ui.frame();
+            assert_eq!(ui.input(|input| input.focus_id()), Some(source_focus));
+        }
+
+        // 3. Render both Light & Dark DocInfoModal over Center Peek (export when AFFINE_EVIDENCE_DIR is set).
+        for (theme, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-11-28");
+            state.open_peek_view(TARGET);
+            let modal_ui = Workbench::new(state);
+            modal_ui.click("desktop.peek.open_info");
+            modal_ui.frame();
+            modal_ui.shell(|shell, window, _| {
+                assert!(shell.state.peek_view.is_open());
+                assert!(shell.state.peek_view.info_open);
+                let elements = &window.frame_snapshot().elements;
+                assert!(elements.contains_key("desktop.peek.modal"));
+                assert!(elements.contains_key("desktop.header.dialog"));
+                if let Some(dir) = std::env::var_os("AFFINE_EVIDENCE_DIR") {
+                    let out = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&out).unwrap();
+                    window
+                        .render_to_image()
+                        .unwrap()
+                        .save(out.join(format!("after-peek-doc-info-{tag}.png")))
+                        .unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn peek_selection_survives_promotion_to_current_new_tab_and_split() {
+        use std::collections::BTreeSet;
+
+        use crate::peek_view::PeekSelection;
+
+        for control in [
+            "desktop.peek.open_current",
+            "desktop.peek.open_new_tab",
+            "desktop.peek.open_split",
+        ] {
+            // Page mode with blockIds
+            let mut page_state = DesktopAppState::seed_showcase(ThemeMode::Light, DATE);
+            page_state.open_peek_view_with_mode(TARGET, Some(DocViewMode::Page));
+            page_state.peek_view.pending_selection = Some(PeekSelection {
+                block_ids: vec!["p-sync".to_owned(), "code-sync".to_owned()],
+                element_ids: Vec::new(),
+            });
+            let page_ui = Workbench::new(page_state);
+            page_ui.click(control);
+            page_ui.frame();
+            page_ui.shell(|shell, _, cx| {
+                assert!(!shell.state.peek_view.is_open(), "{control} page");
+                assert_eq!(
+                    shell.state.split.active().active_route().doc_id(),
+                    Some(TARGET)
+                );
+                assert_eq!(shell.state.split.active().active_mode(), DocViewMode::Page);
+                let editor = shell
+                    .editor_host()
+                    .pane_entity(shell.state.split.active().id)
+                    .expect("promoted page editor");
+                assert_eq!(
+                    editor.read(cx).block_selection(),
+                    ["p-sync", "code-sync"],
+                    "{control} page block selection"
+                );
+            });
+
+            // Edgeless mode with elementIds
+            let mut board_state = DesktopAppState::seed_showcase(ThemeMode::Light, DATE);
+            board_state.open_peek_view_with_mode("doc-board", Some(DocViewMode::Edgeless));
+            board_state.peek_view.pending_selection = Some(PeekSelection {
+                block_ids: Vec::new(),
+                element_ids: vec!["shape-sidebar".to_owned()],
+            });
+            let board_ui = Workbench::new(board_state);
+            board_ui.click(control);
+            board_ui.frame();
+            board_ui.shell(|shell, _, cx| {
+                assert!(!shell.state.peek_view.is_open(), "{control} edgeless");
+                assert_eq!(
+                    shell.state.split.active().active_route().doc_id(),
+                    Some("doc-board")
+                );
+                assert_eq!(
+                    shell.state.split.active().active_mode(),
+                    DocViewMode::Edgeless
+                );
+                let editor = shell
+                    .editor_host()
+                    .pane_entity(shell.state.split.active().id)
+                    .expect("promoted edgeless editor");
+                assert_eq!(
+                    editor.read(cx).edgeless_selection(),
+                    &BTreeSet::from(["shape-sidebar".to_owned()]),
+                    "{control} edgeless element selection"
+                );
+            });
+        }
+    }
+}
